@@ -11,3 +11,10 @@ results/
 [Ll]ogs/
 [Uu]ser[Ss]ettings/
 [Mm]emory[Cc]aptures/
+
+venv/
+**/Library/
+**/Temp/
+**/Logs/
+**/obj/
+**/UserSettings/

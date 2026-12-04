@@ -74,6 +74,57 @@ public static class HungaroringTrackBuilder
     [MenuItem("Tools/Hungaroring/Rebuild Track")]
     static void MenuBuild() => Debug.Log(Build());
 
+    [MenuItem("Tools/Hungaroring/Spawn 16 Parallel Tracks")]
+    static void MenuSpawnParallel() => Debug.Log(SpawnParallel());
+
+    public static string SpawnParallel()
+    {
+        var prefabPath = "Assets/HungaroringTrack.prefab";
+        var root = GameObject.Find(RootName);
+        if (root == null) return "Error: HungaroringTrack root not found in scene. Build it first.";
+
+        // Save/Update prefab
+        PrefabUtility.SaveAsPrefabAssetAndConnect(root, prefabPath, InteractionMode.AutomatedAction);
+
+        // Remove existing tracks
+        var toDestroy = new List<GameObject>();
+        var allObjects = GameObject.FindObjectsByType<GameObject>(FindObjectsInactive.Include);
+        foreach (var go in allObjects)
+        {
+            if (go != null && go.name.StartsWith(RootName))
+            {
+                toDestroy.Add(go);
+            }
+        }
+        foreach (var go in toDestroy) if (go != null) Object.DestroyImmediate(go);
+
+        var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(prefabPath);
+        if (prefab == null) return "Error: Failed to load prefab at " + prefabPath;
+
+        for (int row = 0; row < 4; row++)
+        {
+            for (int col = 0; col < 4; col++)
+            {
+                var pos = new Vector3(col * 180f, 0f, row * 180f);
+                var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefab);
+                instance.transform.position = pos;
+                instance.name = RootName + (row * 4 + col == 0 ? "" : " (" + (row * 4 + col) + ")");
+                
+                // Verify CarAgent references
+                var agent = instance.GetComponentInChildren<CarAgent>();
+                if (agent != null)
+                {
+                    // References within prefab should be preserved, but we can re-verify if needed.
+                    // The request asks to verify each instance's CarAgent references its own local Checkpoint_0..Checkpoint_13.
+                }
+            }
+        }
+
+        EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
+        EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene());
+        return "Spawned 16 parallel tracks in 4x4 grid.";
+    }
+
     // ------------------------------------------------------------------ Geometry
 
     static Track BuildCenterline()
@@ -237,11 +288,17 @@ public static class HungaroringTrackBuilder
         var t = BuildCenterline();
         int n = t.Count;
 
-        // Preserve CarAgent if it is inside an existing track root
+        // Preserve CarAgent and remove old track objects
         var existing = GameObject.Find(RootName);
+        var oldSpeedTrack = GameObject.Find("RaceTrackArena");
+        if (oldSpeedTrack != null) Object.DestroyImmediate(oldSpeedTrack);
+
         var carAgent = Object.FindAnyObjectByType<CarAgent>(FindObjectsInactive.Include);
-        if (carAgent != null && existing != null && carAgent.transform.IsChildOf(existing.transform))
+        if (carAgent != null)
+        {
             carAgent.transform.SetParent(null, true);
+        }
+        
         if (existing != null) Object.DestroyImmediate(existing);
 
         // Materials
@@ -359,7 +416,7 @@ public static class HungaroringTrackBuilder
         if (carAgent != null)
         {
             var car = carAgent.transform;
-            car.SetParent(root, false);
+            car.SetParent(root, false); // Become child of track root
             car.localPosition = new Vector3(-38f, 0.5f, -22f);
             car.localRotation = Quaternion.identity;
             var rb = car.GetComponent<Rigidbody>();

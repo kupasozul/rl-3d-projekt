@@ -11,7 +11,6 @@ public class CarAgent : Agent
     [Header("Realistic Driving Physics")]
     public float acceleration = 24f;
     public float maxSpeed = 19f;
-    [UnityEngine.Serialization.FormerlySerializedAs("turnSpeed")]
     [Tooltip("Maximum yaw rate (deg/s) at full steering lock.")]
     public float maxTurnSpeed = 125f;
     [Tooltip("Braking deceleration (m/s^2) at full brake.")]
@@ -63,6 +62,11 @@ public class CarAgent : Agent
     private int nextCheckpointIndex;
     private float lapTimer;
 
+    // Driving inputs (strictly clamped)
+    private float steerInput;
+    private float throttleInput;
+    private float brakeInput;
+
     // Driving state
     private float currentSteer;
     private float currentBrake;
@@ -93,6 +97,10 @@ public class CarAgent : Agent
         rb.linearVelocity = Vector3.zero;
         rb.angularVelocity = Vector3.zero;
 
+        steerInput = 0f;
+        throttleInput = 0f;
+        brakeInput = 0f;
+
         currentSteer = 0f;
         currentBrake = 0f;
         yawRateDeg = 0f;
@@ -101,9 +109,9 @@ public class CarAgent : Agent
         bodyRoll = 0f;
         bodyPitch = 0f;
 
-        // Enyhén változó rajtpozíció és szög minden epizódban
-        transform.localPosition = new Vector3(Random.Range(-6f, -3f), 0.5f, Random.Range(-17f, -14f));
-        transform.localRotation = Quaternion.Euler(0f, 90f + Random.Range(-10f, 10f), 0f);
+        // Hungaroring rajtpozíció: X=-38 (főegyenes), Z=-22 (rajtrács közepe táján)
+        transform.localPosition = new Vector3(-38f + Random.Range(-1.5f, 1.5f), 0.5f, -22f + Random.Range(-3f, 3f));
+        transform.localRotation = Quaternion.Euler(0f, Random.Range(-5f, 5f), 0f);
 
         // Teleport után ne húzzon csíkot a pálya felett
         if (skidTrails != null)
@@ -123,9 +131,50 @@ public class CarAgent : Agent
         lapTimer += Time.fixedDeltaTime;
         ApplyLateralFriction();
 
+        // 1. Acceleration
+        if (rb.linearVelocity.magnitude < maxSpeed)
+        {
+            rb.AddForce(transform.forward * throttleInput * acceleration, ForceMode.Acceleration);
+        }
+
+        // 2. Braking
+        currentBrake = brakeInput;
+        if (brakeInput > 0.05f)
+        {
+            Vector3 planarVel = Vector3.ProjectOnPlane(rb.linearVelocity, Vector3.up);
+            float planarSpeed = planarVel.magnitude;
+            if (planarSpeed > 0.01f)
+            {
+                float deltaV = Mathf.Min(brakeInput * brakeStrength * Time.fixedDeltaTime, planarSpeed);
+                rb.AddForce(-planarVel / planarSpeed * deltaV, ForceMode.VelocityChange);
+            }
+        }
+
+        // 3. Progressive Steering
+        currentSteer = Mathf.MoveTowards(currentSteer, steerInput, steerResponse * Time.fixedDeltaTime);
         float forwardSpeed = transform.InverseTransformDirection(rb.linearVelocity).z;
-        longitudinalAccel = (forwardSpeed - prevForwardSpeed) / Time.fixedDeltaTime;
-        prevForwardSpeed = forwardSpeed;
+        float absForward = Mathf.Abs(forwardSpeed);
+        float lowSpeedFactor = fullSteerSpeed > 0f ? Mathf.Clamp01(absForward / fullSteerSpeed) : 1f;
+        float highSpeedT = Mathf.Clamp01((absForward - fullSteerSpeed) / Mathf.Max(0.01f, maxSpeed - fullSteerSpeed));
+        float highSpeedFactor = Mathf.Lerp(1f, highSpeedSteerFactor, highSpeedT);
+        float direction = forwardSpeed >= 0f ? 1f : -1f;
+
+        float turn = currentSteer * maxTurnSpeed * lowSpeedFactor * highSpeedFactor * direction * Time.fixedDeltaTime;
+        yawRateDeg = turn / Time.fixedDeltaTime;
+        rb.MoveRotation(rb.rotation * Quaternion.Euler(0f, turn, 0f));
+
+        // 4. Hard Speed Cap (Horizontal only)
+        Vector3 flatVel = new Vector3(rb.linearVelocity.x, 0f, rb.linearVelocity.z);
+        if (flatVel.magnitude > maxSpeed)
+        {
+            flatVel = flatVel.normalized * maxSpeed;
+            rb.linearVelocity = new Vector3(flatVel.x, rb.linearVelocity.y, flatVel.z);
+        }
+
+        // Accel calculation for visuals
+        float currentFwdSpeed = transform.InverseTransformDirection(rb.linearVelocity).z;
+        longitudinalAccel = (currentFwdSpeed - prevForwardSpeed) / Time.fixedDeltaTime;
+        prevForwardSpeed = currentFwdSpeed;
     }
 
     private void Update()
@@ -239,46 +288,13 @@ public class CarAgent : Agent
 
     public override void OnActionReceived(ActionBuffers actions)
     {
-        // 3 dimenziós folytonos akciótér [-1, 1] intervallumból
-        float steerInput = Mathf.Clamp(actions.ContinuousActions[0], -1f, 1f);
-        float throttleInput = Mathf.Clamp(actions.ContinuousActions[1], -1f, 1f);
-        float brakeInput = Mathf.Clamp(actions.ContinuousActions[2], -1f, 1f);
+        // Strictly clamp actions to prevent exploits
+        throttleInput = Mathf.Clamp(actions.ContinuousActions[0], 0f, 1f);
+        steerInput = Mathf.Clamp(actions.ContinuousActions[1], -1f, 1f);
+        brakeInput = Mathf.Clamp01(actions.ContinuousActions[2]);
 
-        float throttle = (throttleInput + 1f) * 0.5f;
-        if (rb.linearVelocity.magnitude < maxSpeed)
-        {
-            rb.AddForce(transform.forward * throttle * acceleration, ForceMode.Acceleration);
-        }
-
-        // Fékezés: állandó lassulás (m/s^2), így a féktáv a sebesség négyzetével nő
-        float brake = (brakeInput + 1f) * 0.5f;
-        currentBrake = brake;
-        if (brake > 0.05f)
-        {
-            Vector3 planarVel = Vector3.ProjectOnPlane(rb.linearVelocity, Vector3.up);
-            float planarSpeed = planarVel.magnitude;
-            if (planarSpeed > 0.01f)
-            {
-                float deltaV = Mathf.Min(brake * brakeStrength * Time.fixedDeltaTime, planarSpeed);
-                rb.AddForce(-planarVel / planarSpeed * deltaV, ForceMode.VelocityChange);
-            }
-        }
-
-        // Fokozatos kormányzás: a kormányszög nem ugrik, hanem felépül / visszaáll
-        currentSteer = Mathf.MoveTowards(currentSteer, steerInput, steerResponse * Time.fixedDeltaTime);
-
-        // Sebességfüggő kormányzás: álló helyzetben nincs fordulás, lassú hajtűben teljes,
-        // nagy sebességnél stabilitás miatt csökkentett
-        float forwardSpeed = transform.InverseTransformDirection(rb.linearVelocity).z;
-        float absForward = Mathf.Abs(forwardSpeed);
-        float lowSpeedFactor = fullSteerSpeed > 0f ? Mathf.Clamp01(absForward / fullSteerSpeed) : 1f;
-        float highSpeedT = Mathf.Clamp01((absForward - fullSteerSpeed) / Mathf.Max(0.01f, maxSpeed - fullSteerSpeed));
-        float highSpeedFactor = Mathf.Lerp(1f, highSpeedSteerFactor, highSpeedT);
-        float direction = forwardSpeed >= 0f ? 1f : -1f;
-
-        float turn = currentSteer * maxTurnSpeed * lowSpeedFactor * highSpeedFactor * direction * Time.fixedDeltaTime;
-        yawRateDeg = turn / Time.fixedDeltaTime;
-        rb.MoveRotation(rb.rotation * Quaternion.Euler(0f, turn, 0f));
+        // Anti-exploit: disable throttle if braking
+        if (brakeInput > 0.05f) throttleInput = 0f;
 
         // Jutalmak: cél irányú sebesség jutalmazása + időbüntetés a gyors köridőért
         Vector3 dirToNext = (checkpoints[nextCheckpointIndex].position - transform.position).normalized;
@@ -302,12 +318,12 @@ public class CarAgent : Agent
                 AddReward(0.4f);
                 nextCheckpointIndex++;
 
-                // Kör teljesítése esetén köridő-alapú bónusz
+                // Kör teljesítése esetén köridő-alapú bónusz (Hungaroring: ~25-30s egy kör)
                 if (nextCheckpointIndex >= checkpoints.Length)
                 {
                     nextCheckpointIndex = 0;
-                    float speedBonus = Mathf.Clamp(18f - lapTimer, 0f, 10f) * 0.3f;
-                    AddReward(1.5f + speedBonus);
+                    float speedBonus = Mathf.Clamp(30f - lapTimer, 0f, 15f) * 0.4f;
+                    AddReward(2.0f + speedBonus);
                     lapTimer = 0f;
                 }
             }
@@ -333,12 +349,11 @@ public class CarAgent : Agent
         var continuousActions = actionsOut.ContinuousActions;
         var keyboard = UnityEngine.InputSystem.Keyboard.current;
 
-        // No keyboard connected (e.g. headless training): coast with no throttle, no brake
         if (keyboard == null)
         {
             continuousActions[0] = 0f;
-            continuousActions[1] = -1f;
-            continuousActions[2] = -1f;
+            continuousActions[1] = 0f;
+            continuousActions[2] = 0f;
             return;
         }
 
@@ -346,8 +361,8 @@ public class CarAgent : Agent
         if (keyboard.aKey.isPressed || keyboard.leftArrowKey.isPressed) steer -= 1f;
         if (keyboard.dKey.isPressed || keyboard.rightArrowKey.isPressed) steer += 1f;
 
-        continuousActions[0] = steer;
-        continuousActions[1] = keyboard.wKey.isPressed || keyboard.upArrowKey.isPressed ? 1f : -1f;
-        continuousActions[2] = keyboard.spaceKey.isPressed || keyboard.sKey.isPressed ? 1f : -1f;
+        continuousActions[0] = (keyboard.wKey.isPressed || keyboard.upArrowKey.isPressed) ? 1f : 0f;
+        continuousActions[1] = steer;
+        continuousActions[2] = (keyboard.spaceKey.isPressed || keyboard.sKey.isPressed) ? 1f : 0f;
     }
 }
